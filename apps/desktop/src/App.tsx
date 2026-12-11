@@ -67,13 +67,20 @@ import {
   KidIcon,
   tabAgent,
   composeView,
-  fitView,
+  dockSplit,
+  drawnRows,
+  fitSplits,
   folderLines,
-  hideRow,
-  replaceRow,
+  leaveSplit,
+  putSplit,
   rowsOf,
-  showBeside,
+  readSplits,
+  screenOf,
+  splitIndex,
+  unsplit,
   viewSplitId,
+  type SavedSplits,
+  type Splits,
   type View,
   ContextPanel,
   EXTRACT_EVENT,
@@ -259,29 +266,26 @@ function saveSort(mode: SortMode) {
     // Storage can be off; the sort then lasts until the window closes.
   }
 }
-// The rows a window shows side by side (task 8.71), kept per window across restarts.
+// The splits a window keeps (add-sidebar-split-pairs D3), per window across restarts, with the
+// tab the window showed: `shown` is a split's tab, or null when one tab filled the window.
+const splitsKey = (windowId: string) => `terminescu.splits.${windowId}`;
+// Before D3 a window kept one view (task 8.71); it is read once and becomes one shown split.
 const viewKey = (windowId: string) => `terminescu.view.${windowId}`;
-function loadView(windowId: string): View | undefined {
+function loadSplits(windowId: string, sides: readonly SideTab[]): SavedSplits {
   try {
-    const v = JSON.parse(localStorage.getItem(viewKey(windowId)) ?? "null") as View | null;
-    return v && (v.type === "pane" || v.type === "split") ? v : undefined;
+    const read = (key: string) => JSON.parse(localStorage.getItem(key) ?? "null") as unknown;
+    const out = readSplits(read(splitsKey(windowId)), read(viewKey(windowId)), sides);
+    localStorage.removeItem(viewKey(windowId));
+    return out;
   } catch {
-    return undefined;
+    return { splits: [], shown: null };
   }
 }
-/** A view saved before task 8.75 holds row ids; each becomes that row's first tab. */
-function savedTabs(v: View | undefined, sides: readonly SideTab[]): View | undefined {
-  return rowsOf(v).reduce<View | undefined>((out, id) => {
-    const tab = sides.find((s) => s.id === id)?.tabs[0];
-    return out && tab ? replaceRow(out, id, tab.id) : out;
-  }, v);
-}
-function saveView(windowId: string, v: View | undefined) {
+function saveSplits(windowId: string, saved: SavedSplits) {
   try {
-    if (v && v.type === "split") localStorage.setItem(viewKey(windowId), JSON.stringify(v));
-    else localStorage.removeItem(viewKey(windowId));
+    localStorage.setItem(splitsKey(windowId), JSON.stringify(saved));
   } catch {
-    // Storage can be off; the split then lasts until the window closes.
+    // Storage can be off; the splits then last until the window closes.
   }
 }
 
@@ -324,6 +328,8 @@ const collide: CollisionDetection = (args) => {
     const hit = (p: string) => under.filter((c) => String(c.id).startsWith(p));
     return [...hit("gap:"), ...hit("into:")];
   }
+  // A whole split row only moves between rows (add-sidebar-split-pairs).
+  if (String(args.active.id).startsWith("splitrow:")) return under.filter((c) => String(c.id).startsWith("gap:"));
   if (under.length) return under;
   const tabs = args.droppableContainers.filter((c) => !String(c.id).includes(":"));
   return closestCenter({ ...args, droppableContainers: tabs });
@@ -430,10 +436,12 @@ export function App({ windowId, host, workspace, terminals }: AppProps) {
     saveSort(mode);
   };
 
-  // Task 8.75: the tabs shown side by side, saved per window. A window opens on the first one.
-  const [view, setView] = useState<View | undefined>(() => savedTabs(loadView(windowId), win?.sideTabs ?? []));
+  // The window's splits (add-sidebar-split-pairs D2), saved per window. A window opens on the
+  // tab it showed, when that was a split's.
+  const [loaded] = useState(() => loadSplits(windowId, win?.sideTabs ?? []));
+  const [splits, setSplits] = useState<Splits>(loaded.splits);
   const firstShown = () => {
-    const tab = rowsOf(view)[0];
+    const tab = loaded.shown ?? undefined;
     const side = win?.sideTabs.find((s) => s.tabs.some((t) => t.id === tab));
     return side && tab ? { side: side.id, tab } : undefined;
   };
@@ -448,28 +456,33 @@ export function App({ windowId, host, workspace, terminals }: AppProps) {
   const activeTab = tabs.find((t) => t.id === pick(tabs.map((t) => t.id), activeSide && tabBySide[activeSide.id]));
   const panes = activeTab ? panesOf(activeTab.layout) : [];
   const focused = pick(panes, activeTab && focusByTab[activeTab.id]);
-  // The selected tab is always shown; a tab picked in the sidebar or the tab bar takes the
-  // place of the one selected before.
+  // The selected tab's split is on screen, else that tab alone (D1): a pick outside the split
+  // keeps the split for later.
   const prevTab = useRef<{ tab: string; side: string } | undefined>(undefined);
   const tabIds = allTabs.map((t) => t.id);
-  const shownView = tabIds.length ? fitView(view, tabIds, activeTab?.id, prevTab.current?.tab) : view;
+  const liveSplits = tabIds.length ? fitSplits(splits, tabIds) : splits;
+  const shownView = screenOf(liveSplits, activeTab?.id);
   const openTabs = rowsOf(shownView);
+  const shownSplit = splitIndex(liveSplits, activeTab?.id);
+  const savedRef = useRef("");
   useEffect(() => {
-    // The selected tab closed with its row: the next shown tab takes the selection, not its
-    // place. One closed in a folder leaves its place to the folder's next tab.
+    // The selected tab closed: the next tab of its split takes the selection, even in its folder.
     const prev = prevTab.current;
-    if (prev && !tabIds.includes(prev.tab) && activeSide?.id !== prev.side && activeTab && !rowsOf(view).includes(activeTab.id)) {
-      const left = rowsOf(fitView(view, tabIds, undefined, undefined))[0];
+    if (prev && !tabIds.includes(prev.tab)) {
+      const was = splits[splitIndex(splits, prev.tab)];
+      const left = was && rowsOf(was).find((r) => r !== prev.tab && tabIds.includes(r));
       const side = left && sideTabs.find((s) => s.tabs.some((t) => t.id === left));
-      if (side && left) {
+      if (side && left && left !== activeTab?.id) {
         selectTab(side.id, left);
         return;
       }
     }
     prevTab.current = activeTab && activeSide && { tab: activeTab.id, side: activeSide.id };
-    if (tabIds.length && JSON.stringify(shownView) !== JSON.stringify(view)) {
-      setView(shownView);
-      saveView(windowId, shownView);
+    if (liveSplits !== splits) setSplits(liveSplits);
+    const saved = JSON.stringify({ splits: liveSplits, shown: shownSplit >= 0 ? (activeTab?.id ?? null) : null });
+    if (tabIds.length && saved !== savedRef.current) {
+      savedRef.current = saved;
+      saveSplits(windowId, JSON.parse(saved) as SavedSplits);
     }
   });
   // The pixel tooltip under an area's head (task 8.73); it goes when the areas change, so it
@@ -477,12 +490,44 @@ export function App({ windowId, host, workspace, terminals }: AppProps) {
   const areaTip = useTip();
   const openKey = openTabs.join(" ");
   useEffect(() => areaTip.hide(), [openKey]);
-  const changeView = (f: (v: View | undefined) => View | undefined) =>
-    setView((v) => {
-      const next = f(v);
-      saveView(windowId, next);
-      return next;
+  /** The shown split changed by `f`: resized, or an area hidden; one left ends it. */
+  const changeView = (f: (v: View | undefined) => View | undefined) => {
+    const at = activeTab?.id;
+    if (at) setSplits((s) => putSplit(s, at, f(screenOf(s, at))));
+  };
+  /** The side tab holding a tab of this window. */
+  const sideHolding = (tabId: string) => sideTabs.find((s) => s.tabs.some((t) => t.id === tabId));
+  /**
+   * `tabId` leaves its split (Remove from Split, Hide from view, D6); when it was selected, the
+   * split's next tab takes the selection, so the rest stays on screen.
+   */
+  const leaveTab = (tabId: string, keepSelection = false) => {
+    const rest = rowsOf(liveSplits[splitIndex(liveSplits, tabId)]).filter((r) => r !== tabId);
+    setSplits((s) => leaveSplit(s, tabId));
+    const next = rest[0];
+    const side = next && sideHolding(next);
+    if (!keepSelection && tabId === activeTab?.id && side && next) selectTab(side.id, next);
+  };
+  /**
+   * A split row dropped at gap `gap` of the drawn list: its one-tab rows move there, one after
+   * another in the split's order, before the first row at or after the gap that is not theirs.
+   * Folders in the split stay where they are.
+   */
+  const moveSplitRow = async (anchor: string, gap: number) => {
+    const split = liveSplits.find((v) => rowsOf(v).some((t) => sideHolding(t)?.id === anchor));
+    const members = rowsOf(split).flatMap((t) => {
+      const side = sideHolding(t);
+      return side && loneTab(side) ? [side.id] : [];
     });
+    const before = shownSides.slice(gap).find((x) => !members.includes(x.id))?.id;
+    for (const id of members) {
+      const list = sidesOf(workspace.store.getState().workspace);
+      const index = before ? list.findIndex((x) => x.id === before) : list.length;
+      if (index < 0 || !(await send({ type: "MoveSideTab", sideTabId: id, windowId, index }))) return;
+    }
+  };
+  /** The split holding `tabId` ends; its tabs keep running, the selected one fills the window. */
+  const unsplitTab = (tabId: string) => setSplits((s) => unsplit(s, tabId));
   // Each shown tab with its row.
   const areas = openTabs.flatMap((id) => {
     const side = sideTabs.find((s) => s.tabs.some((t) => t.id === id));
@@ -1015,12 +1060,22 @@ export function App({ windowId, host, workspace, terminals }: AppProps) {
     if (TEXT_CHORDS.has(id) && keepForField(id)) return;
     const nth = /^(tab|side)_(\d)$/.exec(id);
     if (nth) {
-      const list = nth[1] === "tab" ? tabs : shownSides;
       const n = Number(nth[2]);
-      const target = n === 9 ? list.at(-1) : list[n - 1];
-      if (!target) return;
-      if (nth[1] === "side") setSideTabId(target.id);
-      else if (activeSide) selectTab(activeSide.id, target.id);
+      const nthOf = <T,>(list: readonly T[]) => (n === 9 ? list.at(-1) : list[n - 1]);
+      if (nth[1] === "tab") {
+        const target = nthOf(tabs);
+        if (target && activeSide) selectTab(activeSide.id, target.id);
+        return;
+      }
+      // Side tabs count as drawn: a split row is one (add-sidebar-split-pairs D7) and shows its
+      // split, on the tab selected last when that is one of its tabs.
+      const row = nthOf(drawnRows(shownSides, liveSplits));
+      if (row?.kind === "side") setSideTabId(row.side.id);
+      else if (row) {
+        const tab = activeTab && row.tabs.includes(activeTab.id) ? activeTab.id : row.tabs[0]!;
+        const side = sideHolding(tab);
+        if (side) selectTab(side.id, tab);
+      }
       return;
     }
     // A plugin action reads `plugin.action`; app actions never hold a dot.
@@ -1080,6 +1135,11 @@ export function App({ windowId, host, workspace, terminals }: AppProps) {
       case "show_alone":
         if (!activeTab || !focused) return;
         return void showAlone(activeTab.id, focused);
+      case "unsplit":
+        // add-sidebar-split-pairs D6: the shown split ends; nothing closes.
+        if (!activeTab || shownSplit < 0) return;
+        unsplitTab(activeTab.id);
+        return refocus();
       case "pane_to_tab":
         // A tab's only pane is already a tab.
         if (!activeTab || !focused || activeTab.layout.type !== "split") return;
@@ -1938,6 +1998,15 @@ export function App({ windowId, host, workspace, terminals }: AppProps) {
     const side = sideTabs.find((sd) => sd.id === target.sideTabId);
     if (!side) return [];
     const others = sideTabs.filter((sd) => sd.id !== side.id);
+    // add-sidebar-split-pairs D6: a tab in a split leaves it, or the split ends.
+    const splitEntries = (tabId: string | undefined): MenuEntry[] =>
+      tabId && splitIndex(liveSplits, tabId) >= 0
+        ? [
+            "-",
+            { id: "split-leave", label: "Remove from Split", run: () => leaveTab(tabId) },
+            { id: "split-end", label: "Unsplit", hint: chordText("unsplit"), run: () => unsplitTab(tabId) },
+          ]
+        : [];
     if (target.kind === "side") {
       return [
         { id: "rename", label: "Rename…", run: () => setRenaming({ id: side.id, in: "list" }) },
@@ -1965,6 +2034,7 @@ export function App({ windowId, host, workspace, terminals }: AppProps) {
           items: others.map((o) => ({ id: `merge:${o.id}`, label: sideTabName(o, docs), run: () => startMerge(side.id, o.id) })),
         },
         { id: "window", label: "Move to new window", run: () => void send({ type: "MoveSideTabToNewWindow", sideTabId: side.id }) },
+        ...splitEntries(loneTab(side)?.id),
         "-",
         { id: "close", label: "Close side tab…", danger: true, run: () => setClosingSide(side) },
       ];
@@ -1986,6 +2056,7 @@ export function App({ windowId, host, workspace, terminals }: AppProps) {
           ...others.map((o) => ({ id: `move:${o.id}`, label: sideTabName(o, docs), run: () => moveTab(tab.id, { side: o.id }) })),
         ],
       },
+      ...splitEntries(tab.id),
       "-",
       { id: "close", label: "Close tab", danger: true, run: () => closeTab(tab.id) },
     ];
@@ -2209,7 +2280,7 @@ export function App({ windowId, host, workspace, terminals }: AppProps) {
     const side = dockZone(box, x, y);
     if (!side) return undefined;
     if (side === "center") return { pane, area: area.tab.id, side, box, small: false };
-    return { pane, area: area.tab.id, side, box, small: !showBeside(shownView, area.tab.id, src.tabs, side, "preview") };
+    return { pane, area: area.tab.id, side, box, small: !dockSplit(liveSplits, area.tab.id, src.tabs, side, "preview") };
   };
   const dockAtRef = useRef(dockAt);
   dockAtRef.current = dockAt;
@@ -2281,7 +2352,8 @@ export function App({ windowId, host, workspace, terminals }: AppProps) {
     const src = dragSource(dragId);
     if (!src) return refocus();
     const show = (row: string) => {
-      changeView((v) => showBeside(v ?? shownView, target, src.tabs, side, viewSplitId()) ?? v);
+      // A row in another split leaves it (D2); a split holds four tabs at most (MAX_SPLIT).
+      setSplits((s) => dockSplit(s, target, src.tabs, side, viewSplitId()) ?? s);
       selectTab(row, src.tabs[0]!);
       refocus();
     };
@@ -2327,7 +2399,7 @@ export function App({ windowId, host, workspace, terminals }: AppProps) {
       const made = await newTabOf(other);
       if (!made || !(await send({ type: "MoveTabToNewSideTab", tabId: made, windowId, index: rowAt + 1 + n }))) return;
     }
-    changeView(() => ({ type: "pane", id: tabId }));
+    setSplits((s) => leaveSplit(s, tabId));
     restore(tabId);
     selectTab(side.id, tabId);
     focusIn(tabId, paneId);
@@ -2404,9 +2476,17 @@ export function App({ windowId, host, workspace, terminals }: AppProps) {
       };
       return startMerge(tabId.slice(5), into, { run });
     }
+    if (tabId.startsWith("splitrow:")) {
+      refocus();
+      return void (at?.startsWith("gap:") && moveSplitRow(tabId.slice(9), Number(at.slice(4))).catch(report));
+    }
     if (tabId.startsWith("side:") && at?.startsWith("gap:")) {
       // Task 8.72: a row dropped between rows moves there; the core counts the index before the
-      // row leaves, so a gap below it needs no adjusting here.
+      // row leaves, so a gap below it needs no adjusting here. A split's cell leaves the split
+      // (add-sidebar-split-pairs D6).
+      const moved = sideTabs.find((s) => s.id === tabId.slice(5));
+      const lone = moved && loneTab(moved);
+      if (lone && splitIndex(liveSplits, lone.id) >= 0) leaveTab(lone.id, true);
       refocus();
       return void send({ type: "MoveSideTab", sideTabId: tabId.slice(5), windowId, index: Number(at.slice(4)) });
     }
@@ -2498,10 +2578,10 @@ export function App({ windowId, host, workspace, terminals }: AppProps) {
     // Tasks 8.71, 8.75: back to one tab, or one tab fewer on screen.
     ...(activeTab && openTabs.length > 1
       ? [
-          { id: "view:alone", label: "Show only this tab", group: "Actions", run: () => changeView(() => ({ type: "pane", id: activeTab.id })) },
+          { id: "view:alone", label: "Show only this tab", group: "Actions", run: () => leaveTab(activeTab.id, true) },
           ...areas
             .filter((x) => x.tab.id !== activeTab.id)
-            .map((x) => ({ id: `view:hide:${x.tab.id}`, label: areaName(x), group: "Hide from the window…", run: () => changeView((v) => hideRow(v, x.tab.id)) })),
+            .map((x) => ({ id: `view:hide:${x.tab.id}`, label: areaName(x), group: "Hide from the window…", run: () => leaveTab(x.tab.id) })),
         ]
       : []),
     ...SORTS.map((m) => ({ id: `sort:${m}`, label: m === sort ? `${m} (now)` : m, group: "Sort side tabs", run: () => changeSort(m) })),
@@ -2515,7 +2595,11 @@ export function App({ windowId, host, workspace, terminals }: AppProps) {
 
   const dragTab = dragging ? allTabs.find((t) => t.id === tabOfDrag(dragging)) : undefined;
   const dragPane = dragging?.startsWith("pane:") ? dragging.slice(5) : undefined;
-  const dragSideTab = dragging?.startsWith("side:") ? sideTabs.find((s) => s.id === dragging.slice(5)) : undefined;
+  const dragSideTab = dragging?.startsWith("side:")
+    ? sideTabs.find((s) => s.id === dragging.slice(5))
+    : dragging?.startsWith("splitrow:")
+      ? sideTabs.find((s) => s.id === dragging.slice(9))
+      : undefined;
   // Every shown row's panes in one tree; a maximized pane shows alone (task 8.39).
   const screen = maxPane && activeTab ? leaf(activeTab.layout, maxPane) : shownView && composeView(shownView, (id) => areas.find((x) => x.tab.id === id)?.tab.layout);
   /** A folder's tabs for a pixel tip: each with its directory, the shown one marked (task 8.74). */
@@ -2629,6 +2713,7 @@ export function App({ windowId, host, workspace, terminals }: AppProps) {
               draggingSide={dragSideTab?.id}
               draggingTab={dragTab?.id}
               open={openTabs}
+              splits={liveSplits}
               reveal={openFolder}
               agents={agents}
               onSelect={(id) => {
@@ -2806,7 +2891,7 @@ export function App({ windowId, host, workspace, terminals }: AppProps) {
                                   onPointerDown={(e) => e.stopPropagation()}
                                   onClick={() => {
                                     areaTip.hide();
-                                    changeView((v) => hideRow(v, tab.id));
+                                    leaveTab(tab.id);
                                   }}
                                 >
                                   ×

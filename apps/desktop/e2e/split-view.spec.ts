@@ -1,9 +1,9 @@
 import { expect, test, type Page } from "@playwright/test";
 import { addTab } from "./add-tab";
 
-// Task 8.71: a window shows two or more sidebar rows side by side. Each shown row is marked
-// open, the selected one carries the orange outline, and a window's only row joins another
-// window as a row of its own.
+// Task 8.71: a window shows two or more sidebar rows side by side, and a window's only row
+// joins another window as a row of its own. add-sidebar-split-pairs: the split is one sidebar
+// row of cells, kept until taken apart; the selected cell carries the orange outline.
 
 async function start(page: Page) {
   await page.setViewportSize({ width: 1280, height: 800 });
@@ -14,9 +14,22 @@ async function start(page: Page) {
 
 const workspace = (page: Page) => page.evaluate(() => (window as any).__terminescu.host.workspace());
 const sideIds = (page: Page) => page.locator(".ao-st").evaluateAll((els) => els.map((e) => (e as HTMLElement).dataset.side!));
+/** The rows on screen in a split: its cells' rows, and any folder row marked open. */
 const openIds = (page: Page) =>
-  page.locator(".side-item[data-open] .ao-st").evaluateAll((els) => els.map((e) => (e as HTMLElement).dataset.side!).sort());
-const selected = (page: Page) => page.locator('.ao-st[aria-current="true"]').getAttribute("data-side");
+  page.evaluate(() => {
+    const cells = [...document.querySelectorAll<HTMLElement>(".side-split.on .split-cell")].map((e) => e.dataset.cellSide!);
+    const rows = [...document.querySelectorAll<HTMLElement>(".side-item[data-open] .ao-st")].map((e) => e.dataset.side!);
+    return [...new Set([...cells, ...rows])].sort();
+  });
+/** The selected row: a plain row, or the selected cell's row in a split. */
+const selected = (page: Page) =>
+  page.evaluate(
+    () =>
+      document.querySelector<HTMLElement>('.ao-st[aria-current="true"]')?.dataset.side ??
+      document.querySelector<HTMLElement>('.split-cell[aria-current="true"]')?.dataset.cellSide ??
+      null,
+  );
+const cellRows = (page: Page) => page.locator(".split-cell").evaluateAll((els) => els.map((e) => (e as HTMLElement).dataset.cellSide!));
 const firstTab = async (page: Page, side: string) => (await workspace(page)).windows[0].sideTabs.find((s: any) => s.id === side).tabs[0];
 const paneOf = async (page: Page, side: string) => (await firstTab(page, side)).layout.id as string;
 const tabOf = async (page: Page, side: string) => (await firstTab(page, side)).id as string;
@@ -51,13 +64,16 @@ test("rows shown side by side are open, and the selected one follows the pane cl
   await expect.poll(() => openIds(page)).toEqual([first!, second].sort());
   await expect(page.locator(".ao-side.split")).toHaveCount(1);
   await expect.poll(() => selected(page)).toBe(first);
+  // One sidebar row holds both, side by side in the areas' order, at the first row's place.
+  await expect.poll(() => cellRows(page)).toEqual([second, first]);
+  await expect(page.locator(".ao-st")).toHaveCount(0);
   // Each area is headed by its row, the selected one underlined (task 8.73).
   await expect(page.locator(".view-head")).toHaveCount(2);
   await expect(page.locator(".view-area.on")).toHaveAttribute("data-area", await tabOf(page, first!));
   // Each area head shows its tab's coloured icon left of the name.
   await expect(page.locator(".view-head .view-tab > .ao-i")).toHaveCount(2);
   // The orange outline is the focus colour.
-  const ring = await page.locator(`[data-side="${first}"]`).evaluate((e) => getComputedStyle(e).boxShadow);
+  const ring = await page.locator(`.split-cell[data-cell-side="${first}"]`).evaluate((e) => getComputedStyle(e).boxShadow);
   expect(ring).toContain("rgb(229, 163, 58)");
 
   // A pane of the other row selects that row; both stay open, each a simple row.
@@ -66,19 +82,24 @@ test("rows shown side by side are open, and the selected one follows the pane cl
   await expect.poll(() => openIds(page)).toEqual([first!, second].sort());
   await expect(page.locator(".ao-st-kids")).toHaveCount(0);
 
-  // A row picked in the sidebar takes the selected area's place.
+  // A row picked outside the split shows alone; the split row stays, and a cell brings it back.
   const third = await addRow(page);
   await expect.poll(() => selected(page)).toBe(third);
-  await expect.poll(() => openIds(page)).toEqual([first!, third].sort());
+  await expect(page.locator(".app-pane .ao-tp")).toHaveCount(1);
+  await expect.poll(() => cellRows(page)).toEqual([second, first]);
+  await page.locator(`.split-cell[data-cell-side="${first}"]`).click();
   await expect(page.locator(".app-pane .ao-tp")).toHaveCount(2);
+  await expect.poll(() => selected(page)).toBe(first);
 
-  // The palette shows one row again.
+  // The palette shows one row again: it leaves the split, which ends with one row left.
   await page.keyboard.press("Meta+p");
   await page.keyboard.type("show only this tab");
   await page.keyboard.press("Enter");
   await expect(page.locator(".app-pane .ao-tp")).toHaveCount(1);
   await expect(page.locator(".side-item[data-open]")).toHaveCount(0);
   await expect(page.locator(".view-head")).toHaveCount(0);
+  await expect(page.locator(".side-split")).toHaveCount(0);
+  await expect.poll(() => sideIds(page)).toEqual([first, second, third]);
 });
 
 test("a folder dropped on a pane's edge shows all its tabs; each head names the folder and its tab", async ({ page }) => {
@@ -125,7 +146,7 @@ test("closing the selected shown row selects the other one", async ({ page }) =>
   await expect(page.locator(".app-pane .ao-tp")).toHaveCount(1);
 });
 
-test("two tabs of one folder show side by side; closing the selected one gives its place to the folder's next tab", async ({ page }) => {
+test("two tabs of one folder show side by side and stay in it; closing the selected one ends the split", async ({ page }) => {
   // Task 8.75.
   await start(page);
   await addTab(page);
@@ -145,11 +166,17 @@ test("two tabs of one folder show side by side; closing the selected one gives i
   await expect.poll(open).toEqual([b, c]);
   await expect(page.locator(".ao-st-kid.active")).toHaveAttribute("data-kid", b!);
   await expect(page.locator(".view-area").first()).toHaveAttribute("data-area", c!);
+  // The folder keeps its tabs; the split row sits just before it, its cells named folder › tab.
+  await expect(kids).toHaveCount(3);
+  await expect(page.locator(".split-cell")).toHaveCount(2);
+  await expect(page.locator(".split-cell").first()).toContainText("›");
 
   await page.evaluate((id) => (window as any).__terminescu.host.send({ type: "CloseTab", tabId: id }), b);
-  await expect.poll(open).toEqual([a, c]);
-  await expect(page.locator(".view-area").nth(1)).toHaveAttribute("data-area", a!);
-  await expect(page.locator(".ao-st-kid.active")).toHaveAttribute("data-kid", a!);
+  await expect.poll(open).toEqual([]);
+  await expect(page.locator(".side-split")).toHaveCount(0);
+  await expect(page.locator(".app-pane .ao-tp")).toHaveCount(1);
+  await expect(page.locator(".ao-st-kid.active")).toHaveAttribute("data-kid", c!);
+  expect(a).toBeTruthy();
 });
 
 test("a window's only row dropped on another window joins it as a simple row", async ({ page }) => {
@@ -246,9 +273,9 @@ test("a hidden tab comes back when picked, and the view is saved with the window
   const { first, second } = await sideBySide(page);
   const savedRows = () =>
     page.evaluate(() => {
-      const key = Object.keys(localStorage).find((k) => k.startsWith("terminescu.view."));
+      const key = Object.keys(localStorage).find((k) => k.startsWith("terminescu.splits."));
       const rows = (v: any): string[] => (v.type === "pane" ? [v.id] : v.children.flatMap(rows));
-      return key ? rows(JSON.parse(localStorage.getItem(key)!)).length : 0;
+      return key ? (JSON.parse(localStorage.getItem(key)!).splits as any[]).flatMap(rows).length : 0;
     });
   await expect.poll(() => savedRows()).toBe(2);
   await page.locator(`.view-area[data-area="${await tabOf(page, second)}"] .view-head button[aria-label='Hide from view']`).click();
@@ -256,7 +283,7 @@ test("a hidden tab comes back when picked, and the view is saved with the window
   // One area left: no split to save, the hidden rows stay in the sidebar.
   await expect.poll(() => savedRows()).toBe(0);
   await expect(page.locator(`.ao-st[data-side="${second}"]`)).toBeVisible();
-  // Picking the hidden row shows it in place of the one selected.
+  // Picking the hidden row shows it alone.
   await page.locator(`.ao-st[data-side="${second}"]`).click();
   await expect(page.locator(`.app-pane .ao-tp[data-pane="${await paneOf(page, second)}"]`)).toBeVisible();
   await expect(page.locator(".app-pane .ao-tp")).toHaveCount(1);

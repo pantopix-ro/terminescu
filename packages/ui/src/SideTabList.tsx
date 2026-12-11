@@ -12,6 +12,7 @@ import type { RenderItem } from "@terminescu/plugin-api";
 import { ShellPicker, usePicker } from "./ShellPicker";
 import { Tip, useTip } from "./Tip";
 import { defaultChord, useChord, useChordOf, withChord } from "./chords";
+import { drawnRows, type Splits } from "./view";
 
 type Tips = ReturnType<typeof useTip>;
 type Picker = ReturnType<typeof usePicker>;
@@ -42,6 +43,8 @@ export interface SideTabListProps {
    * the row holding it, is marked open and the selected one takes the focus border.
    */
   open?: readonly string[];
+  /** The splits the window keeps: each is drawn as one row of cells (add-sidebar-split-pairs). */
+  splits?: Splits;
   /** A folder to open: a row just dropped on a row shows its new folder open (task 8.80). */
   reveal?: { id: string };
   /** Claude sessions by pane: a side tab with one waiting gets the amber marker (D34). */
@@ -217,6 +220,8 @@ export const dropInto = (sideTabId: string) => `into:${sideTabId}`;
 export const dropGap = (index: number) => `gap:${index}`;
 /** Drag id of a side tab row, dropped onto another row to merge (D5). */
 export const dragSide = (sideTabId: string) => `side:${sideTabId}`;
+/** Drag id of a whole split row, by its first one-tab row; it only moves between rows. */
+export const dragSplit = (anchor: string) => `splitrow:${anchor}`;
 export const DROP_END = "gap:end";
 /**
  * Drag and drop id of a tab listed under its folder (task 8.70). It differs from the tab id the
@@ -601,6 +606,144 @@ export function KidIcon({ agent, icon, accent, act, onDoubleClick }: { agent: Ag
   );
 }
 
+/**
+ * A split's row (add-sidebar-split-pairs D5): one cell per tab, side by side in the order of
+ * the areas. A cell selects its tab, which shows the split; a one-tab row's cell drags as that
+ * row (D6), and the row's grip drags the whole split between rows.
+ */
+function SplitRow(props: {
+  tabs: readonly string[];
+  anchor: string;
+  lone: readonly string[];
+  sideTabs: readonly SideTab[];
+  activeTabId: string | undefined;
+  dragging: boolean;
+  agents: Agents;
+  statuses: Readonly<Record<string, Shown>>;
+  docs: DocMarks;
+  subtitles: Readonly<Record<string, string>>;
+  activity: Activities;
+  collapsed: boolean;
+  tips: Tips;
+  onSelectTab(sideTabId: string, tabId: string): void;
+  onMenu?(at: { x: number; y: number }, target: MenuTarget): void;
+  /** Whether a folder lists its tabs now; a folder's tab is renamed there when it does. */
+  kidsShown(sideTabId: string): boolean;
+  renaming?: string;
+  onRename?(id: string, title: string | null): void;
+  onRenameEnd?(): void;
+  onRenameStart?(id: string): void;
+}) {
+  const { tabs, sideTabs, activeTabId, agents, docs, tips } = props;
+  const cells = tabs.flatMap((id) => {
+    const side = sideTabs.find((s) => s.tabs.some((t) => t.id === id));
+    const tab = side?.tabs.find((t) => t.id === id);
+    if (!side || !tab) return [];
+    const lone = !!loneTab(side);
+    const name = lone ? sideTabName(side, docs) : `${sideTabName(side, docs)} › ${tabName(tab, docs)}`;
+    return [{ side, tab, lone, name }];
+  });
+  const on = !!activeTabId && tabs.includes(activeTabId);
+  const need = cells.some((c) => props.statuses[c.tab.id]?.waiting || tabAgent(c.tab, agents)?.state === "waiting" || tabRequest(c.tab, docs));
+  const drag = useDraggable({ id: dragSplit(props.anchor), disabled: !props.lone.length });
+  const names = cells.map((c) => c.name);
+  return (
+    <div
+      ref={drag.setNodeRef}
+      className={`side-split${on ? " on" : ""}${need ? " need" : ""}${drag.isDragging ? " lifted" : ""}`}
+      data-split={tabs.join(" ")}
+      role="group"
+      aria-label={`Split: ${names.join(", ")}`}
+      onMouseEnter={(e) => props.collapsed && !props.dragging && tips.beside(e.currentTarget, "Split", names)}
+      onMouseLeave={tips.hide}
+    >
+      {!props.collapsed && props.lone.length > 0 && (
+        <span className="split-grip" aria-label="Move split" title="Drag to move the split" {...drag.listeners}>
+          <i className="ao-i ao-i-drag" aria-hidden="true" />
+        </span>
+      )}
+      {cells.map((c) => (
+        <SplitCell key={c.tab.id} {...props} cell={c} active={c.tab.id === activeTabId} />
+      ))}
+    </div>
+  );
+}
+
+function SplitCell(props: Parameters<typeof SplitRow>[0] & { cell: { side: SideTab; tab: Tab; lone: boolean; name: string }; active: boolean }) {
+  const { cell, agents, tips } = props;
+  const { side, tab, lone, name } = cell;
+  // A one-tab row is drawn only as its cell, so the cell renames it; a folder's tab renames in
+  // its folder, unless the folder hides its tabs.
+  const renameId = lone ? side.id : tab.id;
+  const editing = props.renaming === renameId && (lone || !props.kidsShown(side.id));
+  // A one-tab row's cell is that row: it drags out of the split as the row (D6). Other cells
+  // keep an id of their own, so the folder's row keeps `side:<folder>`.
+  const drag = useDraggable({ id: lone ? dragSide(side.id) : `cell:${tab.id}`, disabled: !lone || editing });
+  const target: MenuTarget = lone ? { kind: "side", sideTabId: side.id } : { kind: "tab", sideTabId: side.id, tabId: tab.id };
+  const waiting = props.statuses[tab.id]?.waiting || tabAgent(tab, agents)?.state === "waiting" || tabRequest(tab, props.docs);
+  const accent = tab.accent ?? (lone ? side.accent : undefined);
+  const icon = lone ? (side.icon ?? tab.icon) : tab.icon;
+  return (
+    <div
+      ref={drag.setNodeRef}
+      {...(lone ? drag.listeners : {})}
+      role="button"
+      tabIndex={0}
+      className={`split-cell${props.active ? " active" : ""}${waiting ? " need" : ""}${drag.isDragging ? " lifted" : ""}`}
+      style={accent && ({ "--st-accent": `var(--neon-${accent})` } as React.CSSProperties)}
+      data-cell-tab={tab.id}
+      data-cell-side={side.id}
+      aria-current={props.active ? "true" : undefined}
+      aria-label={name}
+      onClick={() => props.onSelectTab(side.id, tab.id)}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") props.onSelectTab(side.id, tab.id);
+        else if (menuKey(e) && props.onMenu) {
+          e.preventDefault();
+          props.onMenu(menuAt(e), target);
+        }
+      }}
+      onContextMenu={(e) => {
+        if (!props.onMenu) return;
+        e.preventDefault();
+        props.onMenu(menuAt(e), target);
+      }}
+      // A cell too narrow for its name shows it in the tip; a cut name shows whole (D5).
+      onMouseEnter={(e) => {
+        if (props.collapsed || props.dragging) return;
+        const n = e.currentTarget.querySelector<HTMLElement>(".split-n");
+        if (!n || n.offsetWidth === 0) tips.beside(e.currentTarget, name, props.subtitles[tab.id] ? [props.subtitles[tab.id]!] : undefined);
+        else tips.expand(n, name);
+      }}
+      onMouseLeave={tips.hide}
+    >
+      <KidIcon agent={tabAgent(tab, agents)} icon={icon} accent={accent} act={props.activity[tab.id]} />
+      {editing ? (
+        <RenameInput
+          value={tab.title ?? (lone ? sideTabName(side, props.docs) : tabName(tab, props.docs))}
+          label="Tab name"
+          onDone={(v) => props.onRename?.(tab.id, v.trim() || null)}
+          onCancel={() => props.onRenameEnd?.()}
+        />
+      ) : (
+        !props.collapsed && (
+          <span
+            className="split-n"
+            onDoubleClick={(e) => {
+              e.stopPropagation();
+              tips.hide();
+              props.onRenameStart?.(renameId);
+            }}
+          >
+            {props.activity[tab.id] === "wait" && <AskMark />}
+            {name}
+          </span>
+        )
+      )}
+    </div>
+  );
+}
+
 export function SideTabList({
   sideTabs,
   activeId,
@@ -616,6 +759,7 @@ export function SideTabList({
   draggingSide,
   draggingTab,
   open = [],
+  splits = [],
   reveal,
   agents = {},
   statuses = {},
@@ -663,7 +807,35 @@ export function SideTabList({
   return (
     <nav className={`ao-side${collapsed ? " collapsed" : ""}${shown.length ? " split" : ""}${dragging ? " dragging" : ""}${reorder ? " reorder" : ""}`} aria-label="Side tabs">
       <div className="side-list" onScroll={hideAll}>
-        {sideTabs.map((s, i) => (
+        {drawnRows(sideTabs, splits).map((r) =>
+          r.kind === "split" ? (
+            <div key={`split:${r.tabs.join(" ")}`} className={`side-item split-item${r.tabs.includes(activeTabId ?? "") ? " active open" : ""}`}>
+              <Gap index={r.index} dragging={gapOn} skip={still(r.index)} />
+              <SplitRow
+                tabs={r.tabs}
+                anchor={r.anchor}
+                lone={r.lone}
+                sideTabs={sideTabs}
+                activeTabId={activeTabId}
+                dragging={dragging}
+                agents={agents}
+                statuses={statuses}
+                docs={docs}
+                subtitles={subtitles}
+                activity={activity}
+                collapsed={collapsed}
+                tips={tips}
+                onSelectTab={onSelectTab}
+                onMenu={onMenu}
+                kidsShown={(id) => !collapsed && (expanded[id] ?? true)}
+                renaming={renaming}
+                onRename={onRename}
+                onRenameEnd={onRenameEnd}
+                onRenameStart={onRenameStart}
+              />
+            </div>
+          ) : (
+          (({ side: s, index: i }) => (
           <div
             key={s.id}
             className={`side-item${s.id === activeId ? " active" : ""}${shown.some((t) => s.tabs.some((x) => x.id === t)) ? " open" : ""}`}
@@ -703,7 +875,9 @@ export function SideTabList({
               decorate={decorate}
             />
           </div>
-        ))}
+          ))(r)
+          ),
+        )}
         <Gap index={sideTabs.length} dragging={gapOn} skip={still(sideTabs.length)} />
         <Gap index={sideTabs.length} dragging={dragging && !draggingSide} end />
         {/* The empty space under the last row: hovering it shows a + that adds a terminal at the
