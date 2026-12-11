@@ -110,6 +110,12 @@
    "accel": "Cmd+Alt+M"
   },
   {
+   "id": "unsplit",
+   "label": "Unsplit",
+   "menu": "Shell",
+   "accel": "Ctrl+Cmd+Alt+U"
+  },
+  {
    "id": "open_transcript",
    "label": "Open Transcript",
    "menu": "Shell",

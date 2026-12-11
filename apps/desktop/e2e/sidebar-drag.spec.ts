@@ -178,11 +178,13 @@ test("a tab from another window, its side tab's only one, shows beside as its ro
   await page.evaluate(({ b, edge }) => (window as any).__terminescu.host.dragDrop({ tabId: b, ...edge }), { b, edge });
   await expect(page.locator(".app-pane .ao-tp")).toHaveCount(2);
   await expect.poll(async () => (await workspace(page)).windows.length).toBe(1);
-  await expect.poll(() => sideIds(page)).toEqual([first, away]);
+  // Both rows now share one split row (add-sidebar-split-pairs); the core keeps their order.
+  await expect.poll(async () => (await workspace(page)).windows[0].sideTabs.map((s: any) => s.id)).toEqual([first, away]);
+  await expect(page.locator(".split-cell")).toHaveCount(2);
   expect(await tabsOf(page, away)).toEqual([b]);
   expect(await varsOf(page, away)).toEqual(["repo=acme/api"]);
   expect(await varsOf(page, first!)).toEqual([]);
   // Nothing merged: no toast, and the arrival is selected.
   await expect(page.locator(".toast")).toHaveCount(0);
-  await expect(page.locator(`[data-side="${away}"]`)).toHaveAttribute("aria-current", "true");
+  await expect(page.locator(`.split-cell[data-cell-side="${away}"]`)).toHaveAttribute("aria-current", "true");
 });
